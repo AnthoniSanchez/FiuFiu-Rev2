@@ -7,12 +7,15 @@ Cada ventana, botón y tabla está explicado en comentarios y docstrings.
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from modelos import (ArticuloNuevo, ArticuloUsado, BilleteraDigital,
                      Marketplace, Tarjeta, Usuario, cargar_demostracion, dinero)
-from persistencia import cargar, guardar
+from persistencia import cargar, guardar, exportar_datos, importar_datos
+from almacenamiento import (RepositorioJSON, RepositorioMySQL,
+                            leer_preferencias, guardar_preferencias)
 from estilos import CONFIG, preparar_estilos
 
 
@@ -25,33 +28,53 @@ class AppFiufiu(tk.Tk):
         self.geometry('1110x680')
         self.minsize(900, 550)
         self.configure(bg=CONFIG['fondo'])
-        # El archivo JSON se ubica junto a los scripts: es fácil verlo y copiarlo.
-        # Cada ZIP tiene su carpeta, por lo que las ediciones son independientes.
-        self.ruta_datos = Path(__file__).resolve().parent / 'datos_fiufiu.json'
+        # Los dos repositorios tienen la misma interfaz: cargar, guardar, etc.
+        # JSON se utiliza de forma predeterminada y no necesita MySQL instalado.
+        carpeta = Path(__file__).resolve().parent
+        self.ruta_datos = carpeta / 'datos_fiufiu.json'
+        self.ruta_preferencias = carpeta / 'preferencias_almacenamiento.json'
         self.aviso_carga = ''
-        crear_archivo = False
-
-        # Compatibilidad: recupera una instalación anterior guardada en .fiufiu.
-        ruta_anterior = Path.home() / '.fiufiu' / CONFIG['archivo']
         try:
-            if self.ruta_datos.exists():
-                self.market = cargar(self.ruta_datos)
-            elif ruta_anterior.exists():
-                self.market = cargar(ruta_anterior)
-                crear_archivo = True  # Migrar a la carpeta actual, sin borrar el anterior.
-            else:
-                self.market = cargar_demostracion()
-                crear_archivo = True  # Crear JSON incluso en el primer inicio.
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            # No sobrescribir automáticamente un archivo que podría recuperarse.
-            self.market = cargar_demostracion()
-            self.aviso_carga = f'No se pudo cargar el guardado: {exc}'
-
-        if crear_archivo:
+            preferencias = leer_preferencias(self.ruta_preferencias)
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror('Configuración de almacenamiento',
+                                 'No se pudieron leer las preferencias.\n\n' + str(exc))
+            self.destroy()
+            raise SystemExit(1) from exc
+        self.modo_almacenamiento = preferencias['modo']
+        self.config_mysql = preferencias['mysql']
+        # La contraseña existe únicamente en memoria (o en el entorno del proceso).
+        self.clave_mysql = os.getenv('FIUFIU_DB_PASSWORD', '')
+        if self.modo_almacenamiento == 'mysql' and not self._solicitar_clave_mysql():
+            self.destroy()
+            raise SystemExit(0)
+        self.repositorio = self._crear_repositorio(self.modo_almacenamiento)
+        try:
+            self.market = self._cargar_o_inicializar(self.repositorio)
+        except Exception as exc:
+            if self.modo_almacenamiento != 'mysql' or not messagebox.askyesno(
+                'No se pudo acceder a MySQL',
+                f'No fue posible cargar MySQL:\n{exc}\n\n'
+                '¿Abrir FIUFIU con JSON en su lugar?\n\n'
+                'IMPORTANTE: JSON puede tener datos distintos de MySQL; '
+                'no se realizará ninguna sincronización automática.',
+                parent=self,
+            ):
+                messagebox.showerror('No se pudo abrir FIUFIU', str(exc))
+                self.destroy()
+                raise SystemExit(1) from exc
             try:
-                guardar(self.market, self.ruta_datos)
-            except OSError as exc:
-                self.aviso_carga = f'No se pudo crear el JSON en la carpeta: {exc}'
+                json_repo = RepositorioJSON(self.ruta_datos)
+                datos = self._cargar_o_inicializar(json_repo)
+                guardar_preferencias(self.ruta_preferencias, 'json', self.config_mysql)
+                self.modo_almacenamiento = 'json'
+                self.repositorio = json_repo
+                self.market = datos
+                self.aviso_carga = 'Se abrió el almacenamiento JSON (MySQL no se modificó).'
+            except Exception as error_json:
+                messagebox.showerror('No se pudo abrir JSON', str(error_json))
+                self.destroy()
+                raise SystemExit(1) from error_json
 
         preparar_estilos(self)
         self.usuario_actual = tk.StringVar()
@@ -62,9 +85,55 @@ class AppFiufiu(tk.Tk):
         self._actualizar_todo()
         self.protocol('WM_DELETE_WINDOW', self.destroy)
         if self.aviso_carga:
-            self.after(150, lambda: messagebox.showwarning('Archivo no cargado',
-                self.aviso_carga + '\n\nSe muestran datos de demostración; '
-                'el archivo original no se ha sobrescrito.'))
+            self.after(150, lambda: messagebox.showinfo('Importación inicial',
+                self.aviso_carga + '\n\nEl JSON original se conservó como respaldo.'))
+
+    def _solicitar_clave_mysql(self) -> bool:
+        """Solicita la contraseña solo cuando se va a usar MySQL."""
+        clave = simpledialog.askstring(
+            'Conexión a MySQL',
+            f"Contraseña de {self.config_mysql['usuario']} "
+            f"en {self.config_mysql['host']}:",
+            show='*', parent=self,
+        )
+        if clave is None:
+            return False
+        self.clave_mysql = clave
+        return True
+
+    def _crear_repositorio(self, modo: str, config_mysql: dict | None = None,
+                          clave: str | None = None):
+        """Crea el backend elegido sin modificar los demás componentes."""
+        if modo == 'json':
+            return RepositorioJSON(self.ruta_datos)
+        opciones = dict(config_mysql if config_mysql is not None else self.config_mysql)
+        opciones['password'] = clave if clave is not None else self.clave_mysql
+        return RepositorioMySQL(opciones)
+
+    def _cargar_o_inicializar(self, repositorio) -> Marketplace:
+        """Carga datos guardados; si está vacío, importa los anteriores o demo."""
+        repositorio.preparar()
+        if repositorio.existe():
+            return repositorio.cargar()
+        ruta_anterior = Path.home() / '.fiufiu' / CONFIG['archivo']
+        # Solo la primera inicialización copia datos. Nunca pisa una base existente.
+        if self.ruta_datos.exists() and not isinstance(repositorio, RepositorioJSON):
+            market = cargar(self.ruta_datos)
+            self.aviso_carga = 'Los datos iniciales de JSON se copiaron a MySQL.'
+        elif ruta_anterior.exists():
+            market = cargar(ruta_anterior)
+            self.aviso_carga = 'Se recuperaron datos de una versión anterior.'
+        else:
+            market = cargar_demostracion()
+        repositorio.guardar(market)
+        return market
+
+    def _descripcion_guardado(self) -> str:
+        """Texto informativo que identifica el almacenamiento activo."""
+        if self.modo_almacenamiento == 'json':
+            return 'Guardado automático: JSON (datos_fiufiu.json)'
+        return ('Guardado automático: MySQL '
+                f"({self.config_mysql['base_datos']} en {self.config_mysql['host']})")
 
     # ------------------- onstrucción de la ventana principal -------------------
     def _crear_interfaz(self) -> None:
@@ -86,8 +155,6 @@ class AppFiufiu(tk.Tk):
             self.selector_usuario = ttk.Combobox(lado, state='readonly', width=24,
                                                 textvariable=self.usuario_actual)
             self.selector_usuario.pack(side='left')
-            ttk.Button(lado, text='Guardar JSON', command=self._guardar_manual).pack(
-                side='left', padx=(14, 0))
         else:
             # Edición MUY BÁSICA: solo una fila de controles nativos de Tkinter
             # sin banner, títulos grandes, colores ni elementos decorativos
@@ -98,8 +165,6 @@ class AppFiufiu(tk.Tk):
             self.selector_usuario = ttk.Combobox(barra_superior, state='readonly',
                                                 width=24, textvariable=self.usuario_actual)
             self.selector_usuario.pack(side='left')
-            ttk.Button(barra_superior, text='Guardar JSON',
-                       command=self._guardar_manual).pack(side='right')
         self.selector_usuario.bind('<<ComboboxSelected>>', self._cambiar_usuario)
 
         # El Notebook agrupa funciones relacionadas, sin pedir comandos de consola.
@@ -319,9 +384,9 @@ class AppFiufiu(tk.Tk):
 
     def _crear_ayuda(self):
         """Pestaña de ayuda con exportación/importación y reinicio de demo."""
-        panel = self._nueva_pestana('Ayuda y datos')
+        panel = self._nueva_pestana('Ayuda')
         self._barra(panel, 'Ayuda y almacenamiento',
-                    'Las dos versiones se ejecutan con Python, sin instalar paquetes.')
+                    'Puedes elegir el almacenamiento sin cambiar la interfaz.')
         texto = (
             'USO PRINCIPAL\n'
             '1. Cambia el usuario activo desde el selector superior.\n'
@@ -333,9 +398,9 @@ class AppFiufiu(tk.Tk):
             '• El programa es una simulación: no cobra dinero real.\n'
             '• Comisión del marketplace: 5 % del subtotal, pagada por el comprador.\n'
             '• El vendedor recibe solo el valor de sus productos.\n'
-            '• Perfiles, productos, carritos y compras se guardan en datos_fiufiu.json.\n'
-            '• El archivo aparece junto a los scripts de cada edición.\n'
-            '• Cada edición usa su propio archivo JSON.\n\n'
+            '• Los datos se guardan automáticamente en JSON o MySQL.\n'
+            '• Cambiar almacenamiento permite copiar o recuperar los datos.\n'
+            '• Se recomienda abrir una sola instancia del programa.\n\n'
             'COPIA DE SEGURIDAD\n'
             'Puedes exportar tus datos a un JSON y recuperarlos mediante Importar.\n'
             'Restablecer borra el estado actual y recupera los tres usuarios de prueba.'
@@ -343,11 +408,12 @@ class AppFiufiu(tk.Tk):
         ttk.Label(panel, text=texto, justify='left').pack(anchor='w', pady=(8, 18))
         acciones = ttk.Frame(panel)
         acciones.pack(anchor='w')
-        self._boton(acciones, 'Guardar JSON ahora', self._guardar_manual, True)
+        self._boton(acciones, 'Cambiar almacenamiento...', self._cambiar_almacenamiento, True)
         self._boton(acciones, 'Exportar JSON...', self._exportar_json)
         self._boton(acciones, 'Importar JSON...', self._importar_json)
         self._boton(acciones, 'Restablecer demostración', self._restablecer)
-        ttk.Label(panel, text=f'Guardado automático: {self.ruta_datos}',
+        self.texto_guardado = tk.StringVar(value=self._descripcion_guardado())
+        ttk.Label(panel, textvariable=self.texto_guardado,
                   style='Secundaria.TLabel').pack(anchor='w', pady=16)
 
     # -------------------------- Selección y refresco --------------------------
@@ -488,28 +554,37 @@ class AppFiufiu(tk.Tk):
         self.resumen_ventas['text'] = f'Ingresos como vendedor: {dinero(u.saldo_ventas)}'
 
     def _ejecutar(self, funcion, correcto: str) -> bool:
-        """Ejecuta una acción, notifica errores y guarda el nuevo estado."""
+        """Ejecuta una acción y vuelve al estado anterior si falla el guardado."""
+        estado_anterior = exportar_datos(self.market)
         try:
             funcion()
         except (ValueError, KeyError, TypeError) as exc:
-            # Una autorización rechazada sí cambia el estado a RECHAZADO.
-            # Por eso también guardamos cuando una operación controlada falla.
-            self._guardar_automatico()
+            # Una autorización rechazada puede cambiar el estado a RECHAZADO.
+            if not self._guardar_automatico():
+                self.market = importar_datos(estado_anterior)
             self._actualizar_todo()
             messagebox.showerror('No se pudo completar', str(exc))
             return False
-        self._guardar_automatico()
+        guardado = self._guardar_automatico()
+        if not guardado:
+            self.market = importar_datos(estado_anterior)
         self._actualizar_todo()
+        if not guardado:
+            return False
         self.mensaje_estado.set(correcto)
         return True
 
-    def _guardar_automatico(self) -> None:
-        """Persiste cambios inmediatamente, incluso si no se exporta nada."""
+    def _guardar_automatico(self) -> bool:
+        """Guarda los cambios utilizando el repositorio activo."""
         try:
-            guardar(self.market, self.ruta_datos)
-        except OSError as exc:
+            self.repositorio.guardar(self.market)
+            return True
+        except Exception as exc:
             messagebox.showwarning('No se pudo guardar',
-                                   f'Los datos siguen en memoria, pero no se guardaron:\n{exc}')
+                f'Error al guardar en {self.repositorio.nombre}.\n'
+                'La operación no se guardó; se restaurará el estado anterior.\n'
+                f'Detalle: {exc}', parent=self)
+            return False
 
     # ------------------------------ Formularios -------------------------------
     def _registrar_usuario(self) -> None:
@@ -843,17 +918,151 @@ class AppFiufiu(tk.Tk):
     def _entregar(self) -> None:
         self._aplicar_a_transaccion('confirmar_entrega', 'Entrega confirmada.')
 
-    # ----------------------------- Manejo de archivos --------------------------
-    def _guardar_manual(self) -> None:
-        """Guarda inmediatamente perfiles y artículos en datos_fiufiu.json."""
-        try:
-            guardar(self.market, self.ruta_datos)
-        except OSError as exc:
-            messagebox.showerror('No se pudo guardar JSON', str(exc))
-            return
-        self.mensaje_estado.set(f'Datos guardados: {self.ruta_datos}')
-        messagebox.showinfo('Archivo JSON guardado',
-                            f'Se guardaron perfiles, artículos y operaciones en:\n{self.ruta_datos}')
+    # ----------------------------- Persistencia de datos ------------------------
+    def _cambiar_almacenamiento(self) -> None:
+        """Muestra una única ventana de configuración con opciones JSON/MySQL."""
+        dialogo = tk.Toplevel(self)
+        dialogo.title('Cambiar almacenamiento')
+        dialogo.transient(self)
+        dialogo.resizable(False, False)
+        dialogo.grab_set()
+
+        panel = ttk.Frame(dialogo, padding=16)
+        panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text='Selecciona dónde guardar los datos de FIUFIU:').pack(
+            anchor='w', pady=(0, 8))
+        modo = tk.StringVar(value=self.modo_almacenamiento)
+        opciones = ttk.Frame(panel)
+        opciones.pack(anchor='w', pady=(0, 10))
+        ttk.Radiobutton(opciones, text='Archivo JSON', variable=modo,
+                        value='json').pack(side='left', padx=(0, 20))
+        ttk.Radiobutton(opciones, text='Base de datos MySQL', variable=modo,
+                        value='mysql').pack(side='left')
+
+        campos = ttk.LabelFrame(panel, text='Conexión MySQL', padding=10)
+        campos.pack(fill='x')
+        valores = {
+            'host': tk.StringVar(value=self.config_mysql['host']),
+            'puerto': tk.StringVar(value=str(self.config_mysql['puerto'])),
+            'usuario': tk.StringVar(value=self.config_mysql['usuario']),
+            'base_datos': tk.StringVar(value=self.config_mysql['base_datos']),
+            'password': tk.StringVar(value=self.clave_mysql),
+        }
+        entradas = []
+        for i, (campo, nombre) in enumerate((
+            ('host', 'Servidor (host)'), ('puerto', 'Puerto'),
+            ('usuario', 'Usuario'), ('base_datos', 'Base de datos'),
+            ('password', 'Contraseña'),
+        )):
+            ttk.Label(campos, text=nombre + ':').grid(row=i, column=0,
+                                                     sticky='w', pady=3, padx=(0, 10))
+            entrada = ttk.Entry(campos, textvariable=valores[campo], width=31,
+                                show='*' if campo == 'password' else '')
+            entrada.grid(row=i, column=1, sticky='ew', pady=3)
+            entradas.append(entrada)
+        campos.columnconfigure(1, weight=1)
+        ttk.Label(panel, text='La contraseña no se guarda en archivos.',
+                  style='Secundaria.TLabel').pack(anchor='w', pady=(8, 0))
+
+        def actualizar_campos(*_):
+            estado = 'normal' if modo.get() == 'mysql' else 'disabled'
+            for entrada in entradas:
+                entrada.configure(state=estado)
+
+        modo.trace_add('write', actualizar_campos)
+        actualizar_campos()
+
+        def aplicar():
+            nuevo_modo = modo.get()
+            try:
+                nueva_cfg = {
+                    'host': valores['host'].get().strip(),
+                    'puerto': int(valores['puerto'].get().strip()),
+                    'usuario': valores['usuario'].get().strip(),
+                    'base_datos': valores['base_datos'].get().strip(),
+                }
+                if not all((nueva_cfg['host'], nueva_cfg['usuario'],
+                            nueva_cfg['base_datos'])):
+                    raise ValueError('Completa servidor, usuario y base de datos.')
+                if not 1 <= nueva_cfg['puerto'] <= 65535:
+                    raise ValueError('El puerto debe estar entre 1 y 65535.')
+            except ValueError as exc:
+                messagebox.showerror('Configuración inválida', str(exc), parent=dialogo)
+                return
+            nueva_clave = valores['password'].get()
+            if (nuevo_modo == self.modo_almacenamiento and
+                    (nuevo_modo == 'json' or
+                     (nueva_cfg == self.config_mysql and
+                      nueva_clave == self.clave_mysql))):
+                dialogo.destroy()
+                return
+
+            candidato = self._crear_repositorio(nuevo_modo, nueva_cfg, nueva_clave)
+            try:
+                candidato.preparar()
+                hay_datos = candidato.existe()
+            except Exception as exc:
+                messagebox.showerror('No se pudo conectar',
+                    'No se ha cambiado el almacenamiento.\n\n' + str(exc),
+                    parent=dialogo)
+                return
+            nuevo_market = self.market
+            if hay_datos:
+                decision = messagebox.askyesnocancel(
+                    'Datos en el almacenamiento seleccionado',
+                    f'Ya hay datos guardados en {candidato.nombre}.\n\n'
+                    'SÍ: copiar los datos ACTUALES al destino (reemplazará '
+                    'sus datos existentes).\n\n'
+                    'NO: cargar los datos que YA existen en el destino '
+                    '(sin borrar los del almacenamiento anterior).\n\n'
+                    'CANCELAR: no hacer cambios.',
+                    parent=dialogo,
+                )
+                if decision is None:
+                    return
+                try:
+                    if decision:
+                        candidato.guardar(self.market)
+                    else:
+                        nuevo_market = candidato.cargar()
+                except Exception as exc:
+                    messagebox.showerror('No se pudo cambiar', str(exc),
+                                         parent=dialogo)
+                    return
+            else:
+                # La primera vez copia el estado que el usuario estaba utilizando.
+                try:
+                    candidato.guardar(self.market)
+                except Exception as exc:
+                    messagebox.showerror('No se pudo copiar los datos', str(exc),
+                                         parent=dialogo)
+                    return
+            try:
+                guardar_preferencias(self.ruta_preferencias, nuevo_modo, nueva_cfg)
+            except OSError as exc:
+                messagebox.showerror('No se pudieron guardar las preferencias',
+                                     str(exc), parent=dialogo)
+                return
+
+            self.modo_almacenamiento = nuevo_modo
+            self.config_mysql = nueva_cfg
+            self.clave_mysql = nueva_clave
+            self.repositorio = candidato
+            self.market = nuevo_market
+            self.texto_guardado.set(self._descripcion_guardado())
+            self._actualizar_todo()
+            self.mensaje_estado.set(f'Almacenamiento activo: {candidato.nombre}.')
+            dialogo.destroy()
+            messagebox.showinfo('Almacenamiento actualizado',
+                f'Ahora FIUFIU guarda automáticamente en {candidato.nombre}.',
+                parent=self)
+
+        botones = ttk.Frame(panel)
+        botones.pack(anchor='e', pady=(14, 0))
+        ttk.Button(botones, text='Aplicar', command=aplicar).pack(side='left', padx=(0, 8))
+        ttk.Button(botones, text='Cancelar', command=dialogo.destroy).pack(side='left')
+        dialogo.bind('<Escape>', lambda _evento: dialogo.destroy())
+        dialogo.wait_window()
 
     def _exportar_json(self) -> None:
         """Permite guardar una copia manual en la carpeta elegida por el usuario."""
@@ -881,20 +1090,29 @@ class AppFiufiu(tk.Tk):
         except (OSError, ValueError, KeyError, TypeError) as exc:
             messagebox.showerror('No se pudo importar', str(exc))
             return
+        try:
+            self.repositorio.guardar(nuevo_market)
+        except Exception as exc:
+            messagebox.showerror('No se pudo importar', str(exc))
+            return
         self.market = nuevo_market
-        self._guardar_automatico()
+        self.mensaje_estado.set(f'Respaldo importado y guardado en {self.repositorio.nombre}.')
         self._actualizar_todo()
-        self.mensaje_estado.set('Copia de seguridad importada.')
 
     def _restablecer(self) -> None:
         """Recupera los datos de ejemplo después de una confirmación explícita."""
         if not messagebox.askyesno('Restablecer demostración',
              'Esta acción reemplazará los datos actuales. ¿Restablecer los datos de prueba?'):
             return
-        self.market = cargar_demostracion()
-        self._guardar_automatico()
-        self._actualizar_todo()
+        nuevos_datos = cargar_demostracion()
+        try:
+            self.repositorio.guardar(nuevos_datos)
+        except Exception as exc:
+            messagebox.showerror('No se pudo restablecer', str(exc))
+            return
+        self.market = nuevos_datos
         self.mensaje_estado.set('Se restauraron los usuarios y artículos de demostración.')
+        self._actualizar_todo()
 
 
 def main() -> None:

@@ -398,17 +398,17 @@ class Marketplace:
 
 
 def cargar_demostracion() -> Marketplace:
-    """Crea los mismos tres usuarios y tres artículos del proyecto Java."""
+    """Crea los usuarios iniciales Antho, Aldo y Mel y tres publicaciones."""
     market = Marketplace()
-    ana = Usuario('U001', 'Ana', 'ana@fiufiu.cl')
-    benjamin = Usuario('U002', 'Benjamín', 'benja@fiufiu.cl')
-    camila = Usuario('U003', 'Camila', 'camila@fiufiu.cl')
-    for usuario in (ana, benjamin, camila):
+    antho = Usuario('U001', 'Antho', 'antho@fiufiu.csxo')
+    aldo = Usuario('U002', 'Aldo', 'aldido@gmail.com')
+    mel = Usuario('U003', 'Mel', 'kimmely-uwu@hola.com')
+    for usuario in (antho, aldo, mel):
         market.registrar_usuario(usuario)
     for articulo in (
-        ArticuloNuevo('A001', 'Teclado mecánico', 35000, 5, benjamin, 12),
-        ArticuloUsado('A002', 'Audífonos gamer', 18000, 3, camila, 'Buen estado'),
-        ArticuloNuevo('A003', 'Mouse inalámbrico', 15000, 8, ana, 6),
+        ArticuloNuevo('A001', 'Teclado mecánico', 35000, 5, aldo, 12),
+        ArticuloUsado('A002', 'Audífonos gamer', 18000, 3, mel, 'Buen estado'),
+        ArticuloNuevo('A003', 'Mouse inalámbrico', 15000, 8, antho, 6),
     ):
         market.publicar_articulo(articulo)
     return market
